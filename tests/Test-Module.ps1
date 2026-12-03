@@ -121,6 +121,47 @@ $i = Invoke-Parqueter inspect $out3 --rows 3
 Assert-Match $i.Text '(?m)^\s+08:15:00$' 'objects: a TimeSpan is a time'
 Assert-Match $i.Text '(?m)^\s+17:45:00$' 'objects: a string HH:mm is a time'
 
+# --- 2c. Splitting into several files -------------------------------------------
+Write-Host 'MaxFileSize'
+$big = New-Object System.Data.DataTable
+$c = $big.Columns.Add('Id', [int]); $c.AllowDBNull = $false
+$null = $big.Columns.Add('Text', [string])
+$rand = New-Object System.Random 7
+for ($n = 1; $n -le 4000; $n++) {
+    $bytes = New-Object byte[] 16; $rand.NextBytes($bytes)
+    $null = $big.Rows.Add($n, ([BitConverter]::ToString($bytes) -replace '-', ''))
+}
+$splitOut = Join-Path $work 'split.parquet'
+$result = Export-ParqueterFromReader -Reader $big.CreateDataReader() -Path $splitOut -ParqueterPath $Exe -MaxFileSize 60KB -RowGroupSize 200
+Assert-True ($result.Rows -eq 4000) 'the rows are counted'
+Assert-True ($result.Files.Count -ge 2) "the output is spread over several files ($($result.Files.Count))"
+Assert-True (-not (Test-Path $splitOut)) 'there is no file with the plain name'
+$total = 0
+foreach ($f in $result.Files) {
+    Assert-True (Test-Path -LiteralPath $f) "listed file exists: $(Split-Path $f -Leaf)"
+    $total += [long]([regex]::Match((Invoke-Parqueter inspect $f --rows 0).Text, '(?m)^rows: (\d+)').Groups[1].Value)
+}
+Assert-True ($total -eq 4000) 'the files hold every row once'
+Assert-True (($result.Files | ForEach-Object { Split-Path $_ -Leaf }) -contains ('split_0001_of_{0:D4}.parquet' -f $result.Files.Count)) 'the first file is part 1 of n'
+Assert-True (@(Get-ChildItem $work -Filter 'split*.tmp').Count -eq 0) 'no temporary file is left'
+
+$single = Export-ParqueterFromReader -Reader $table.CreateDataReader() -Path (Join-Path $work 'plain.parquet') -ParqueterPath $Exe -ColumnOverride $override
+Assert-True ($single.Files.Count -eq 1 -and $single.Files[0] -eq $single.Path) 'without MaxFileSize Files is just the path'
+
+$piped = 1..3000 | ForEach-Object { [pscustomobject]@{ Key = "K$_" } } |
+    Export-ParqueterObjects -Schema @(New-ParqueterColumn Key string -NotNull) -Path (Join-Path $work 'objects-split.parquet') -ParqueterPath $Exe -MaxFileSize 8KB -RowGroupSize 100
+Assert-True ($piped.Files.Count -ge 2 -and $piped.Rows -eq 3000) "objects can be split too ($($piped.Files.Count) files)"
+
+# a failure at the end must remove every part, also the finished ones, even though the module has to kill parqueter
+$late = New-Object System.Data.DataTable
+$null = $late.Columns.Add('N', [string])
+for ($n = 1; $n -le 4000; $n++) { $null = $late.Rows.Add([string]$n) }
+$null = $late.Rows.Add('abc')
+$lateOut = Join-Path $work 'late.parquet'
+$message = Get-Failure { Export-ParqueterFromReader -Reader $late.CreateDataReader() -Path $lateOut -ParqueterPath $Exe -ColumnOverride @{ N = @{ Type = 'int32' } } -MaxFileSize 2KB -RowGroupSize 100 }
+Assert-True ($null -ne $message) 'a value that does not fit stops a split export'
+Assert-True (@(Get-ChildItem $work -File | Where-Object { $_.Name -like 'late*' }).Count -eq 0) 'and leaves neither parts nor temporary files'
+
 # --- 3. Failures leave nothing behind ---------------------------------------
 Write-Host 'Failures'
 $bad = Join-Path $work 'bad.parquet'

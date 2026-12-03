@@ -13,7 +13,8 @@ One small `parqueter.exe` does the writing, and a PowerShell 5.1 module feeds it
 
 [Quick start](#quick-start) · [Install](#install) · [Standalone: CSV](#standalone-csv-files) ·
 [Schema files](#schema-files) · [JSON Lines](#json-lines) · [Inspect](#inspect-a-parquet-file) ·
-[PowerShell module](#powershell-module-windows-powershell-51) · [Snowflake](#loading-the-files-into-snowflake) ·
+[PowerShell module](#powershell-module-windows-powershell-51) · [Splitting](#splitting-large-output-into-several-files) ·
+[Snowflake](#loading-the-files-into-snowflake) ·
 [Troubleshooting](#troubleshooting) · [Limits](#limits) · [Build and test](#build-and-test)
 
 ## Quick start
@@ -149,7 +150,8 @@ parqueter csv ledger.csv ledger.parquet --ascii-names --write-schema ledger.sche
 | `--null <text>` | text that means null besides an empty field (repeatable) |
 | `--keep-empty-strings` | an empty field in a string column is `""` instead of null |
 | `--row-group-size <n>` | rows per Parquet row group (default 100000) |
-| `--force` | overwrite the output file |
+| `--max-file-size <size>` | split the output into several files of about this size at most, for example `250MB` (see [Splitting](#splitting-large-output-into-several-files)). Default: one file |
+| `--force` | overwrite the output file (or the files of an earlier split) |
 
 **What inference does**
 
@@ -195,7 +197,7 @@ Quoting of *column names* is a different matter: it is Snowflake SQL, not Parque
 ## JSON Lines
 
 ```
-parqueter jsonl <input.jsonl | -> <output.parquet> [--schema <file>] [--write-schema <file>] [--encoding <name>] [--row-group-size <n>] [--force]
+parqueter jsonl <input.jsonl | -> <output.parquet> [--schema <file>] [--write-schema <file>] [--encoding <name>] [--row-group-size <n>] [--max-file-size <size>] [--force]
 ```
 
 One JSON value per line. Unless `--schema` is given, the **first line is the schema** (the same JSON as a schema file, on one
@@ -260,12 +262,13 @@ or the reader fails half way, no file is left behind.
 
 | Command | Use |
 |---|---|
-| `Export-ParqueterFromReader` | any open `IDataReader` to a Parquet file. Parameters: `-Reader`, `-Path`, `-ParqueterPath`, `-ColumnOverride`, `-Force`, `-RowGroupSize`, `-WriteSchema` |
-| `Export-ParqueterObjects` | objects from the pipeline (for instance from a REST call) with a declared schema. Parameters: `-InputObject`, `-Schema`, `-Path`, `-ParqueterPath`, `-Force`, `-RowGroupSize` |
+| `Export-ParqueterFromReader` | any open `IDataReader` to a Parquet file. Parameters: `-Reader`, `-Path`, `-ParqueterPath`, `-ColumnOverride`, `-Force`, `-RowGroupSize`, `-MaxFileSize`, `-WriteSchema` |
+| `Export-ParqueterObjects` | objects from the pipeline (for instance from a REST call) with a declared schema. Parameters: `-InputObject`, `-Schema`, `-Path`, `-ParqueterPath`, `-Force`, `-RowGroupSize`, `-MaxFileSize` |
 | `Get-ParqueterSchema` | show what `Export-ParqueterFromReader` will write for a reader (and which columns need an override) |
 | `New-ParqueterColumn` | declare one column: `-Name`, `-Type`, `-NotNull`, `-Precision`, `-Scale` |
 
-Both export commands return an object with `Path`, `Rows` and `Columns`.
+Both export commands return an object with `Path`, `Files` (the files that were written: just `Path` unless `-MaxFileSize` is used),
+`Rows` and `Columns`.
 
 ### SQL Server
 
@@ -364,6 +367,47 @@ exactly. Speed depends on the machine and the network; memory does not grow with
 **Tested with** a `DataTable` reader (`tests/Test-Module.ps1`, no server needed) and with SQL Server 2014 through both
 `System.Data.SqlClient` and ODBC (schema, nullability, national letters, decimals, timestamps, and the 11.9 million rows above).
 
+## Splitting large output into several files
+
+Loaders work best with many files of moderate size (Snowflake recommends 100-250 MB compressed) and load them in parallel,
+so one file of several gigabytes is slower to load than ten of 250 MB. `--max-file-size` (`-MaxFileSize` in the module) writes
+the output as a series of files:
+
+```powershell
+.\parqueter.exe csv orders.csv out\orders.parquet --max-file-size 200MB --row-group-size 20000
+# for example: wrote 12345678 rows to 5 files:
+#   out\orders_0001_of_0005.parquet  2469136 rows  197.8 MB
+#   ...
+```
+```powershell
+$result = Export-ParqueterFromReader -Reader $reader -Path out\orders.parquet -MaxFileSize 200MB -RowGroupSize 20000
+$result.Files        # the five paths
+```
+
+* **The size** is a number of bytes or a number with `KB`, `MB` or `GB` (1024-based): `250MB`, `1.5GB`, `5000000`. In the module it is
+  an ordinary PowerShell number, so `250MB` works as written.
+* **How a file is cut.** Rows are written in the order they arrive, so there is no choice to make about *how* to split: the
+  first file gets the first rows, and a new file starts when the next row group would take the current one beyond the size
+  (the footer is allowed for). Every file is complete, with the whole schema, and can be read on its own. If the order matters,
+  put an `ORDER BY` in the query; nothing else decides it. A loader should not depend on the order of the files either, since it
+  reads them in parallel: keep what must be ordered in a column.
+* **Sizes are approximate.** The size of a file is only known after the data is encoded and compressed, so it is checked after each
+  row group. Files end up somewhat below the size, by up to a row group; in the test, with a row group a tenth of the size, they were about 90 % of it. For files closer to the size use a smaller `--row-group-size`. A *single* row group bigger than the size
+  cannot be split: it becomes a file of its own, bigger than the size, and parqueter warns (lower `--row-group-size`).
+* **Names.** `out\orders.parquet` becomes `out\orders_0001_of_0005.parquet`, `..._0002_of_0005`, and so on. The number of files
+  is part of the name, so a missing file is easy to see, and a loader can use one pattern (`orders_*_of_*.parquet`). A run that
+  fits in one file is still named `orders_0001_of_0001.parquet`, so scripts need not handle two cases. The plain name
+  `out\orders.parquet` is not written.
+* **All or nothing.** The files are written under temporary names and renamed when all are complete, so a failure (a bad value on row
+  five million) leaves no files at all, and never an incomplete set that looks like the whole.
+* **Repeating a run.** Without `--force` a run is refused if parts of an earlier run exist. With `--force` they are replaced, and
+  leftover parts of a *larger* earlier run are deleted (only files named like a part of this output; `orders_2024.parquet` is not
+  touched), so a stale `..._0006_of_0006` cannot be loaded together with the new files.
+* **No rows** gives one file with the schema and no rows.
+
+Splitting is by size only. Splitting by the value of a column (`date=2026-01-01/...`, as query engines use to skip files) is a
+different feature that parqueter does not have; it does not help loading into a table anyway.
+
 ## Loading the files into Snowflake
 
 Tested with a file of 458,862 rows and 28 columns (national letters in some column names, decimals, a timestamp), and with
@@ -391,7 +435,18 @@ COPY INTO ledger FROM @mystage/ledger.parquet
 sub-query must be a single scalar value" (cause unknown); there the column list can be generated instead and pasted
 into `CREATE TABLE ledger ( ... )`:
 `SELECT GENERATE_COLUMN_DESCRIPTION(ARRAY_AGG(OBJECT_CONSTRUCT(*)), 'table') FROM TABLE(INFER_SCHEMA(...))`.
-Required columns in the Parquet file become `NOT NULL`. Check the load with `parqueter inspect --stats` against
+Required columns in the Parquet file become `NOT NULL`. **Several files** ([Splitting](#splitting-large-output-into-several-files))
+are loaded by one `COPY`, in parallel, and Snowflake skips files it has already loaded into the table (so a failed run can be repeated):
+`PUT` takes a wildcard and `COPY` takes a stage path with an optional `PATTERN`. Not yet tried against an account:
+
+```sql
+PUT file://C:/data/out/orders_*_of_*.parquet @mystage/orders/ AUTO_COMPRESS = FALSE PARALLEL = 8;
+
+COPY INTO orders FROM @mystage/orders/ PATTERN = '.*orders_.*_of_.*[.]parquet'
+  FILE_FORMAT = (FORMAT_NAME = 'pq_logical') MATCH_BY_COLUMN_NAME = CASE_SENSITIVE;
+```
+
+Check the load with `parqueter inspect --stats` against
 `SELECT COUNT(*), SUM(...), MIN(...), MAX(...)` on the table.
 
 **Do not work around the option by changing how timestamps are stored.** Older Parquet writers store a timestamp with the legacy
@@ -418,6 +473,8 @@ avoids all three. For plain names use `--ascii-names` (or an alias in the query)
 | module: `Column 'X': the reader does not give a usable decimal precision and scale` | Give `-ColumnOverride @{ X = @{ Type = 'decimal'; Precision = 18; Scale = 2 } }` |
 | module: `cannot store` a binary column | Convert it in the query (for example to a hex string) |
 | module: `parqueter.exe was not found` | Pass `-ParqueterPath`, set `$env:PARQUETER_EXE`, or put the exe next to the module |
+| `The output already has N file(s) such as ..._0001_of_0004.parquet` | Parts of an earlier `--max-file-size` run are there. Use `--force` to replace them (leftover parts are deleted too) |
+| `warning: one row group is ..., more than --max-file-size` | A single row group is bigger than the size, so a file is bigger too. Lower `--row-group-size` |
 | Snowflake shows a timestamp or a time of day as a number | Use a file format with `USE_LOGICAL_TYPE = TRUE` (the Snowsight load dialog uses the default format; load with SQL as above) |
 | Snowflake shows timestamps shifted by hours | The file was not written by parqueter: a legacy timestamp read with `USE_LOGICAL_TYPE = TRUE` becomes `TIMESTAMP_LTZ` |
 | a time-like column is a `time` but should be text (or the other way round) | Change its `type` in the schema file (`--write-schema`, edit, `--schema`) |
@@ -469,20 +526,22 @@ or .NET versions.
 
 Building needs the .NET 8 SDK. The repository has a devcontainer (`.devcontainer`) with the SDK, PowerShell 7 and the PSParquet
 module, which works in GitHub Codespaces or any other devcontainer host, so nothing has to be installed locally.
-The tests are PowerShell scripts: `Test-Csv.ps1` and `Test-Jsonl.ps1` run in Windows PowerShell 5.1 and PowerShell 7,
+The tests are PowerShell scripts: `Test-Csv.ps1`, `Test-Jsonl.ps1` and `Test-Split.ps1` run in Windows PowerShell 5.1 and PowerShell 7,
 `Test-Module.ps1` in Windows PowerShell 5.1 only.
 
 ```powershell
 ./publish.ps1                                       # builds publish/parqueter.exe (framework-dependent, single file, win-x64)
 ./tests/Test-Csv.ps1                                # builds and tests with the dotnet CLI (also on Linux)
 ./tests/Test-Jsonl.ps1
+./tests/Test-Split.ps1                              # --max-file-size: several files, order, repeated runs, failures
 ./tests/Test-Csv.ps1 -Exe .\publish\parqueter.exe   # tests the exe, also in Windows PowerShell 5.1
 ./tests/Test-Jsonl.ps1 -Exe .\publish\parqueter.exe
+./tests/Test-Split.ps1 -Exe .\publish\parqueter.exe
 ./tests/Test-Module.ps1 -Exe .\publish\parqueter.exe    # the PowerShell module (Windows PowerShell 5.1)
 ```
 
 **Continuous build and releases.** The GitHub Actions workflow `.github/workflows/build.yml` runs on every push and pull
-request: it builds the exe on a Windows runner and runs `Test-Csv.ps1`, `Test-Jsonl.ps1` and `Test-Module.ps1` in Windows
+request: it builds the exe on a Windows runner and runs `Test-Csv.ps1`, `Test-Jsonl.ps1`, `Test-Split.ps1` and `Test-Module.ps1` in Windows
 PowerShell 5.1. The files of every run can be downloaded as a workflow artifact. To make a release, push a version tag; the
 version is taken from the tag, the tests run first, and the release gets the files listed under [Install](#install):
 

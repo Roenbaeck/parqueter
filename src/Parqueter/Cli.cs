@@ -82,12 +82,18 @@ static class Cli
           --null <text>            Text that means null (besides an empty field). Can be repeated.
           --keep-empty-strings     An empty field in a string column is "" instead of null.
           --row-group-size <n>     Rows per Parquet row group. Default 100000.
-          --force                  Overwrite the output file if it exists.
+          --max-file-size <size>   Split the output into several files of about this size at most, such as 250MB or
+                                   1.5GB (KB, MB and GB are 1024-based; a plain number is bytes). The files are called
+                                   name_0001_of_0003.parquet, name_0002_of_0003.parquet, ... and hold the rows in the
+                                   order they come.
+                                   The size is checked after every row group, so use a smaller --row-group-size for files
+                                   closer to the size. Default: one file.
+          --force                  Overwrite the output file (or the files of an earlier split) if it exists.
 
         jsonl options (input "-" is stdin, so a script can pipe rows in):
           The first line is the schema, the same JSON as a schema file, unless --schema is given.
           Every other line is a row: a JSON array in column order, or an object keyed by column name.
-          --schema <file>, --write-schema <file>, --encoding <name>, --row-group-size <n>, --force
+          --schema <file>, --write-schema <file>, --encoding <name>, --row-group-size <n>, --max-file-size <size>, --force
 
         Types in a schema file: string, bool, int32, int64, decimal, double, dateTime, date, time, guid.
         """;
@@ -127,13 +133,14 @@ static class Cli
     static async Task<int> CsvAsync(Args a)
     {
         a.AllowOnly("schema", "write-schema", "delimiter", "quote", "row-delimiter", "no-header", "ascii-names", "encoding", "culture", "null",
-                    "keep-empty-strings", "row-group-size", "force");
+                    "keep-empty-strings", "row-group-size", "max-file-size", "force");
         if (a.Positional.Count != 2) throw new CliException("Usage: parqueter csv <input.csv> <output.parquet> [options]", 2);
         var input = a.Positional[0];
         var output = a.Positional[1];
 
         if (!File.Exists(input)) throw new CliException($"The input file {input} does not exist.");
-        CheckOutput(output, a);
+        var maxFileBytes = MaxFileSize(a);
+        CheckOutput(output, a, maxFileBytes is not null);
 
         var options = new CsvOptions
         {
@@ -156,20 +163,21 @@ static class Cli
         var schema = inferred ? CsvTable.Infer(input, options) : TableSchema.Load(a.Get("schema")!);
         if (a.Get("write-schema") is { } schemaPath) schema.Save(schemaPath);
 
-        var rows = await ParquetOut.WriteAsync(output, schema, CsvTable.ReadRows(input, schema, options), groupSize);
-        Report(schema, inferred ? "inferred" : "used", rows, output);
+        var result = await ParquetOut.WriteAsync(output, schema, CsvTable.ReadRows(input, schema, options), groupSize, maxFileBytes);
+        Report(schema, inferred ? "inferred" : "used", result, output, maxFileBytes);
         return 0;
     }
 
     static async Task<int> JsonlAsync(Args a)
     {
-        a.AllowOnly("schema", "write-schema", "encoding", "row-group-size", "force");
+        a.AllowOnly("schema", "write-schema", "encoding", "row-group-size", "max-file-size", "force");
         if (a.Positional.Count != 2) throw new CliException("Usage: parqueter jsonl <input.jsonl | -> <output.parquet> [options]", 2);
         var input = a.Positional[0];
         var output = a.Positional[1];
 
         if (input != "-" && !File.Exists(input)) throw new CliException($"The input file {input} does not exist.");
-        CheckOutput(output, a);
+        var maxFileBytes = MaxFileSize(a);
+        CheckOutput(output, a, maxFileBytes is not null);
         var groupSize = RowGroupSize(a);
 
         using var reader = new JsonLinesReader(input, ParseEncoding(a.Get("encoding")));
@@ -177,14 +185,40 @@ static class Cli
         var schema = fromStream ? reader.ReadSchema() : TableSchema.Load(a.Get("schema")!);
         if (a.Get("write-schema") is { } schemaPath) schema.Save(schemaPath);
 
-        var rows = await ParquetOut.WriteAsync(output, schema, reader.ReadRows(schema), groupSize);
-        Report(schema, fromStream ? "schema from the input" : "schema from file", rows, output);
+        var result = await ParquetOut.WriteAsync(output, schema, reader.ReadRows(schema), groupSize, maxFileBytes);
+        Report(schema, fromStream ? "schema from the input" : "schema from file", result, output, maxFileBytes);
         return 0;
     }
 
-    static void CheckOutput(string output, Args a)
+    static void CheckOutput(string output, Args a, bool split)
     {
-        if (File.Exists(output) && !a.Has("force")) throw new CliException($"The output file {output} exists. Use --force to overwrite it.");
+        if (a.Has("force")) return;
+        if (!split)
+        {
+            if (File.Exists(output)) throw new CliException($"The output file {output} exists. Use --force to overwrite it.");
+            return;
+        }
+        var existing = ParquetOut.ExistingParts(output);
+        if (existing.Count > 0)
+            throw new CliException($"The output already has {existing.Count} file(s) such as {existing[0]}. Use --force to replace them.");
+    }
+
+    /// <summary>--max-file-size: a number of bytes, or a number with KB, MB or GB (1024-based).</summary>
+    static long? MaxFileSize(Args a)
+    {
+        if (a.Get("max-file-size") is not { } text) return null;
+        var match = Regex.Match(text.Trim(), @"^(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib)?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!match.Success) throw new CliException($"--max-file-size needs a size such as 250MB or 1.5GB, not '{text}'.", 2);
+        var unit = match.Groups[2].Value.ToLowerInvariant() switch
+        {
+            "kb" or "kib" => 1024.0,
+            "mb" or "mib" => 1024.0 * 1024,
+            "gb" or "gib" => 1024.0 * 1024 * 1024,
+            _ => 1.0,
+        };
+        var bytes = double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) * unit;
+        if (bytes < 1 || bytes > long.MaxValue) throw new CliException($"--max-file-size '{text}' is out of range.", 2);
+        return (long)bytes;
     }
 
     static int RowGroupSize(Args a)
@@ -194,12 +228,22 @@ static class Cli
         return size;
     }
 
-    static void Report(TableSchema schema, string how, long rows, string output)
+    static void Report(TableSchema schema, string how, WriteResult result, string output, long? maxFileBytes)
     {
         Console.WriteLine($"{how}:");
         foreach (var c in schema.Columns)
             Console.WriteLine($"  {c.Name,-16} {TypeName(c),-18} {(c.Nullable ? "nullable" : "not null")}");
-        Console.WriteLine($"wrote {rows} rows to {output}");
+        if (maxFileBytes is null)
+        {
+            Console.WriteLine($"wrote {result.Rows} rows to {output}");
+            return;
+        }
+        Console.WriteLine($"wrote {result.Rows} rows to {result.Files.Count} file{(result.Files.Count == 1 ? "" : "s")}:");
+        foreach (var f in result.Files)
+            Console.WriteLine($"  {f.Path}  {f.Rows} rows  {(f.Bytes / 1048576.0).ToString("F1", CultureInfo.InvariantCulture)} MB");
+        if (result.LargestRowGroupBytes > maxFileBytes)
+            Console.Error.WriteLine($"warning: one row group is {result.LargestRowGroupBytes} bytes, more than --max-file-size ({maxFileBytes}), " +
+                                    "so a file is bigger than that. Use a smaller --row-group-size.");
     }
 
     static string TypeName(Column c) => c.Type == ColumnType.Decimal ? $"decimal({c.Precision ?? 38},{c.Scale ?? 0})" : c.Type.ToString().ToLowerInvariant();
