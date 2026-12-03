@@ -40,7 +40,7 @@ jobs:
           $exe = Join-Path $PWD 'publish\parqueter.exe'
           $PSVersionTable.PSVersion.ToString()
           & $exe --version
-          foreach ($test in 'Test-Csv', 'Test-Jsonl', 'Test-Module') {
+          foreach ($test in 'Test-Csv', 'Test-Jsonl', 'Test-Split', 'Test-Module') {
               & ".\tests\$test.ps1" -Exe $exe
               if ($LASTEXITCODE -ne 0) { throw "$test failed" }
           }

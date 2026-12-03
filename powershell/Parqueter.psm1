@@ -405,9 +405,10 @@ function ConvertTo-ArgumentString {
 }
 
 function Start-ParqueterProcess {
-    param([string] $Exe, [string] $Path, [switch] $Force, [int] $RowGroupSize, [string] $SchemaFile)
+    param([string] $Exe, [string] $Path, [switch] $Force, [int] $RowGroupSize, [string] $SchemaFile, [long] $MaxFileSize)
 
     $arguments = @('jsonl', '-', $Path, '--row-group-size', $RowGroupSize)
+    if ($MaxFileSize -gt 0) { $arguments += @('--max-file-size', $MaxFileSize) }
     if ($Force) { $arguments += '--force' }
     if ($SchemaFile) { $arguments += @('--write-schema', $SchemaFile) }
 
@@ -434,15 +435,51 @@ function Start-ParqueterProcess {
     $utf8 = New-Object System.Text.UTF8Encoding $false
     $writer = New-Object System.IO.StreamWriter($process.StandardInput.BaseStream, $utf8, 65536)
 
-    [pscustomobject]@{ Process = $process; Writer = $writer; Stdout = $stdout; Stderr = $stderr; Path = $Path }
+    [pscustomobject]@{ Process = $process; Writer = $writer; Stdout = $stdout; Stderr = $stderr; Path = $Path; Split = ($MaxFileSize -gt 0) }
+}
+
+# With -MaxFileSize the output is a series of files: orders.parquet becomes orders_0001_of_0003.parquet, orders_0002_of_0003.parquet, ...
+# While it is written, part 2 is orders.parquet.0002.tmp.
+function Get-ParqueterPartPattern {
+    param([string] $Path, [switch] $Temporary)
+    if ($Temporary) { return '^' + [regex]::Escape([System.IO.Path]::GetFileName($Path)) + '\.(\d{4,})\.tmp$' }
+    $stem = [regex]::Escape([System.IO.Path]::GetFileNameWithoutExtension($Path))
+    $extension = [regex]::Escape([System.IO.Path]::GetExtension($Path))
+    '^' + $stem + '_(\d{4,})_of_\d{4,}' + $extension + '$'
+}
+
+function Get-ParqueterOutputFile {
+    param([string] $Path, [bool] $Split)
+    if (-not $Split) { return @($Path) }
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    $pattern = Get-ParqueterPartPattern $Path
+    $parts = New-Object System.Collections.Generic.List[object]
+    foreach ($file in (Get-ChildItem -LiteralPath $directory -File)) {
+        $m = [regex]::Match($file.Name, $pattern, 'IgnoreCase')
+        if ($m.Success) { $parts.Add([pscustomobject]@{ Number = [long]$m.Groups[1].Value; Path = $file.FullName }) }
+    }
+    [string[]]@($parts.ToArray() | Sort-Object Number | ForEach-Object { $_.Path })
+}
+
+# The temporary files of an export that was stopped: one file, or one per part when the output is split.
+function Remove-ParqueterTemporaryFile {
+    param($Context)
+    Remove-Item -LiteralPath ($Context.Path + '.tmp') -Force -ErrorAction SilentlyContinue
+    if ($Context.Split) {
+        $directory = [System.IO.Path]::GetDirectoryName($Context.Path)
+        $pattern = Get-ParqueterPartPattern $Context.Path -Temporary
+        foreach ($file in (Get-ChildItem -LiteralPath $directory -File -ErrorAction SilentlyContinue)) {
+            if ([regex]::IsMatch($file.Name, $pattern, 'IgnoreCase')) { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue }
+        }
+    }
 }
 
 function Stop-ParqueterProcess {
-    # Abort: kill parqueter so it never finishes a partial file, then remove its temporary file.
+    # Abort: kill parqueter so it never finishes a partial file, then remove its temporary file(s).
     param($Context)
     try { if (-not $Context.Process.HasExited) { $Context.Process.Kill() } } catch { }
     try { [void]$Context.Process.WaitForExit(5000) } catch { }
-    Remove-Item -LiteralPath ($Context.Path + '.tmp') -Force -ErrorAction SilentlyContinue
+    Remove-ParqueterTemporaryFile $Context
 }
 
 function Complete-ParqueterProcess {
@@ -473,7 +510,7 @@ function Resolve-WriteFailure {
     $inner = Get-InnerException $ErrorRecord
     if ($inner -is [System.IO.IOException] -and $Context.Process.WaitForExit(5000)) {
         $reason = $Context.Stderr.Result.Trim()
-        Remove-Item -LiteralPath ($Context.Path + '.tmp') -Force -ErrorAction SilentlyContinue
+        Remove-ParqueterTemporaryFile $Context
         if ($reason) { return "parqueter stopped: $reason" }
     }
     Stop-ParqueterProcess $Context
@@ -493,9 +530,16 @@ function Export-ParqueterFromReader {
     .PARAMETER ColumnOverride
         Per column changes: @{ Amount = @{ Type = 'decimal'; Precision = 18; Scale = 2 }; Note = @{ Nullable = $true } }.
         Needed when a provider cannot say a decimal's precision and scale (typically Oracle NUMBER without a declared size).
+    .PARAMETER MaxFileSize
+        Splits the output into several files of about this many bytes at most (250MB, 1GB and so on), for loaders that work best
+        with files of 100-250 MB. They are called orders_0001_of_0003.parquet, orders_0002_of_0003.parquet, ... and hold the rows in the order the
+        reader returns them (use ORDER BY in the query if the order matters). The size is checked after every row group, so use a
+        smaller -RowGroupSize for files closer to the size. 0 (the default) writes one file. The result's Files lists the files.
     .EXAMPLE
         $reader = $command.ExecuteReader()
         Export-ParqueterFromReader -Reader $reader -Path orders.parquet -ParqueterPath C:\tools\parqueter.exe
+    .EXAMPLE
+        Export-ParqueterFromReader -Reader $reader -Path orders.parquet -MaxFileSize 200MB -RowGroupSize 20000
     #>
     [CmdletBinding()]
     param(
@@ -505,6 +549,7 @@ function Export-ParqueterFromReader {
         [hashtable] $ColumnOverride,
         [switch] $Force,
         [int] $RowGroupSize = 100000,
+        [ValidateRange(0, 9223372036854775807)] [long] $MaxFileSize = 0,
         [string] $WriteSchema
     )
 
@@ -514,7 +559,7 @@ function Export-ParqueterFromReader {
     $kinds = [int[]]@($columns | ForEach-Object { [Parqueter.JsonLinesWriter]::KindOf($_.Type) })
     $names = [string[]]@($columns | ForEach-Object { $_.Name })
 
-    $context = Start-ParqueterProcess -Exe $exe -Path $Path -Force:$Force -RowGroupSize $RowGroupSize -SchemaFile $WriteSchema
+    $context = Start-ParqueterProcess -Exe $exe -Path $Path -Force:$Force -RowGroupSize $RowGroupSize -SchemaFile $WriteSchema -MaxFileSize $MaxFileSize
     $rows = 0
     try {
         $context.Writer.Write((ConvertTo-ParqueterSchemaLine $columns) + "`n")
@@ -525,7 +570,7 @@ function Export-ParqueterFromReader {
     }
     Write-Verbose $summary
 
-    [pscustomobject]@{ Path = $Path; Rows = $rows; Columns = $columns }
+    [pscustomobject]@{ Path = $Path; Files = [string[]]@(Get-ParqueterOutputFile $Path $context.Split); Rows = $rows; Columns = $columns }
 }
 
 function Export-ParqueterObjects {
@@ -550,7 +595,8 @@ function Export-ParqueterObjects {
         [Parameter(Mandatory)] [string] $Path,
         [string] $ParqueterPath,
         [switch] $Force,
-        [int] $RowGroupSize = 100000
+        [int] $RowGroupSize = 100000,
+        [ValidateRange(0, 9223372036854775807)] [long] $MaxFileSize = 0
     )
 
     begin {
@@ -571,7 +617,7 @@ function Export-ParqueterObjects {
         $values = New-Object object[] $columns.Count
         $count = 0
 
-        $context = Start-ParqueterProcess -Exe $exe -Path $Path -Force:$Force -RowGroupSize $RowGroupSize
+        $context = Start-ParqueterProcess -Exe $exe -Path $Path -Force:$Force -RowGroupSize $RowGroupSize -MaxFileSize $MaxFileSize
         try {
             $context.Writer.Write((ConvertTo-ParqueterSchemaLine $columns) + "`n")
         } catch {
@@ -605,7 +651,7 @@ function Export-ParqueterObjects {
             throw (Resolve-WriteFailure $context $_)
         }
         Write-Verbose $summary
-        [pscustomobject]@{ Path = $Path; Rows = $count; Columns = $columns }
+        [pscustomobject]@{ Path = $Path; Files = [string[]]@(Get-ParqueterOutputFile $Path $context.Split); Rows = $count; Columns = $columns }
     }
 }
 
